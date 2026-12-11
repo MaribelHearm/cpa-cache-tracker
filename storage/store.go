@@ -81,19 +81,47 @@ type MissReasonStat struct {
 	EffectiveInput int64  `json:"effective_input"`
 }
 
+// A session cache drop: a successful main call whose same-session predecessor ran on the same
+// credential less than SessionDropWindow earlier, with more than SessionDropMinInput input tokens, of
+// which under SessionDropHitRatio were read from cache. On one credential that points at the upstream
+// losing the session's cache, e.g. the account behind the credential being swapped.
+const (
+	SessionDropWindow   = 5 * time.Minute
+	SessionDropMinInput = 20000
+	SessionDropHitRatio = 0.5
+)
+
+// SessionDropStat counts session cache drops per credential.
+type SessionDropStat struct {
+	AuthID string `json:"auth_id"`
+	// Eligible counts calls that met the window and size conditions, dropped or not.
+	Eligible int64   `json:"eligible"`
+	Drops    int64   `json:"drops"`
+	DropRate float64 `json:"drop_rate"`
+	// Sessions counts distinct sessions with at least one drop.
+	Sessions int `json:"sessions"`
+	// UncachedInput sums the uncached input tokens of the dropped calls.
+	UncachedInput int64     `json:"uncached_input"`
+	LastDropAt    time.Time `json:"last_drop_at,omitzero"`
+	// AuthSwitches counts calls in the window whose predecessor ran on another credential; their misses
+	// come from routing, not from the upstream, and are not drops.
+	AuthSwitches int64 `json:"auth_switches"`
+}
+
 // SummaryResponse returns the complete dashboard aggregation payload.
 type SummaryResponse struct {
-	Range              string           `json:"range"`
-	From               time.Time        `json:"from"`
-	To                 time.Time        `json:"to"`
-	Granularity        string           `json:"granularity"`
-	Totals             SummaryTotals    `json:"totals"`
-	Models             []ModelStats     `json:"models"`
-	OverallSeries      []TimeBucket     `json:"overall_series"`
-	ModelSeries        []TimeBucket     `json:"model_series"`
-	MissReasons        []MissReasonStat `json:"miss_reasons"`
-	AvailableModels    []string         `json:"available_models"`
-	AvailableProviders []string         `json:"available_providers"`
+	Range              string            `json:"range"`
+	From               time.Time         `json:"from"`
+	To                 time.Time         `json:"to"`
+	Granularity        string            `json:"granularity"`
+	Totals             SummaryTotals     `json:"totals"`
+	Models             []ModelStats      `json:"models"`
+	OverallSeries      []TimeBucket      `json:"overall_series"`
+	ModelSeries        []TimeBucket      `json:"model_series"`
+	MissReasons        []MissReasonStat  `json:"miss_reasons"`
+	AvailableModels    []string          `json:"available_models"`
+	AvailableProviders []string          `json:"available_providers"`
+	SessionDrops       []SessionDropStat `json:"session_drops"`
 }
 
 // RecordsQuery defines filtering and pagination parameters for request records.
@@ -1001,6 +1029,16 @@ func (s *Store) Summary(q SummaryQuery) SummaryResponse {
 	availModels := make(map[string]struct{})
 	availProviders := make(map[string]struct{})
 
+	recordIndex := make(map[string]int, len(s.records))
+	for i := range s.records {
+		recordIndex[s.records[i].ID] = i
+	}
+	type dropAccum struct {
+		SessionDropStat
+		sessions map[string]struct{}
+	}
+	dropMap := make(map[string]*dropAccum)
+
 	for _, rec := range s.records {
 		if rec.DisplayModel != "" {
 			availModels[rec.DisplayModel] = struct{}{}
@@ -1064,6 +1102,33 @@ func (s *Store) Summary(q SummaryQuery) SummaryResponse {
 		totals.CacheRead += rec.Tokens.CacheRead
 		totals.CacheWrite += rec.Tokens.CacheWrite
 		totals.UncachedInput += rec.Tokens.UncachedInput
+
+		if rec.PrevID != "" && rec.AuthID != "" && rec.Tokens.EffectiveInput > SessionDropMinInput {
+			if i, ok := recordIndex[rec.PrevID]; ok {
+				prev := s.records[i]
+				if gap := rec.Timestamp.Sub(prev.Timestamp); gap >= 0 && gap < SessionDropWindow {
+					d := dropMap[rec.AuthID]
+					if d == nil {
+						d = &dropAccum{SessionDropStat: SessionDropStat{AuthID: rec.AuthID}, sessions: map[string]struct{}{}}
+						dropMap[rec.AuthID] = d
+					}
+					switch {
+					case prev.AuthID != rec.AuthID:
+						d.AuthSwitches++
+					default:
+						d.Eligible++
+						if float64(rec.Tokens.CacheRead) < SessionDropHitRatio*float64(rec.Tokens.EffectiveInput) {
+							d.Drops++
+							d.UncachedInput += rec.Tokens.UncachedInput
+							d.sessions[rec.EffectiveSessionKey] = struct{}{}
+							if rec.Timestamp.After(d.LastDropAt) {
+								d.LastDropAt = rec.Timestamp
+							}
+						}
+					}
+				}
+			}
+		}
 
 		isCold := (rec.PrevID == "" || rec.MissReason == "cold_start")
 		if isCold {
@@ -1270,6 +1335,21 @@ func (s *Store) Summary(q SummaryQuery) SummaryResponse {
 	}
 	sort.Strings(sortedAvailProviders)
 
+	sessionDrops := make([]SessionDropStat, 0, len(dropMap))
+	for _, d := range dropMap {
+		d.Sessions = len(d.sessions)
+		if d.Eligible > 0 {
+			d.DropRate = float64(d.Drops) / float64(d.Eligible) * 100.0
+		}
+		sessionDrops = append(sessionDrops, d.SessionDropStat)
+	}
+	sort.Slice(sessionDrops, func(i, j int) bool {
+		if sessionDrops[i].Drops != sessionDrops[j].Drops {
+			return sessionDrops[i].Drops > sessionDrops[j].Drops
+		}
+		return sessionDrops[i].AuthID < sessionDrops[j].AuthID
+	})
+
 	return SummaryResponse{
 		Range:              rangeStr,
 		From:               from,
@@ -1282,6 +1362,7 @@ func (s *Store) Summary(q SummaryQuery) SummaryResponse {
 		MissReasons:        missReasons,
 		AvailableModels:    sortedAvailModels,
 		AvailableProviders: sortedAvailProviders,
+		SessionDrops:       sessionDrops,
 	}
 }
 

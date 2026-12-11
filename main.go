@@ -418,9 +418,9 @@ func (d *Dispatcher) buildRegistrationLocked() abi.Registration {
 		SchemaVersion: abi.SchemaVersion,
 		Metadata: abi.Metadata{
 			Name:             "cpa-cache-tracker",
-			Version:          "0.1.5",
-			Author:           "Celeste366",
-			GitHubRepository: "https://github.com/Celeste366/cpa-cache-tracker",
+			Version:          "0.1.5-aletheia.1",
+			Author:           "MaribelHearm (fork of Celeste366)",
+			GitHubRepository: "https://github.com/MaribelHearm/cpa-cache-tracker",
 			Logo:             "",
 			ConfigFields: []abi.ConfigField{
 				{
